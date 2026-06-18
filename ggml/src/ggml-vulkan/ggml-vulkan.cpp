@@ -2497,6 +2497,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         specialization_entries[i].size = sizeof(uint32_t);
     }
 
+
     vk::SpecializationInfo specialization_info(
         specialization_entries.size(),
         specialization_entries.data(),
@@ -3749,6 +3750,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_warptile_mmq = { 128,              64,  64, 32, subgroup_size_8,     32, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
         s_warptile_mmq = { subgroup_size_32, 32,  32, 32, s_warptile_wm,       32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
 
+        // (Prefill matmul tile tuning explored but reverted: the only "faster" tiles
+        //  under-covered the output and produced garbage — verified via generation.
+        //  Prefill stays at the stock tiles, AGX-compiler-bound.)
+
         // Integer MMQ has a smaller shared memory profile, but heavier register use
         l_warptile_mmq_int = { 128,             128, 128, 32, subgroup_size_8 * 2, 64, 2, 4, 4, 1, subgroup_size_8 };
         m_warptile_mmq_int = { 128,              64,  64, 32, subgroup_size_8,     32, 2, 2, 2, 1, subgroup_size_8 };
@@ -4638,6 +4643,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
         rm_stdq_int = 2;
+    } else if (device->vendor_id == VK_VENDOR_ID_APPLE) {
+        // M1/AGX was falling through to the generic 1/2. Try GCN-like rows-per-wg.
+        rm_stdq = 2;
+        rm_kq = 4;
     }
     uint32_t rm_iq = 2 * rm_kq;
 
