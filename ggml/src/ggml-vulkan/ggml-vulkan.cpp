@@ -4643,8 +4643,16 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
         rm_stdq_int = 2;
-    } else if (device->vendor_id == VK_VENDOR_ID_APPLE) {
-        // M1/AGX was falling through to the generic 1/2. Try GCN-like rows-per-wg.
+    } else if (device->vendor_id == VK_VENDOR_ID_APPLE
+#if VK_HEADER_VERSION >= 287
+               || device->driver_id == vk::DriverId::eMesaHoneykrisp
+#endif
+              ) {
+        // Apple AGX. NOTE: the Honeykrisp (Asahi) Vulkan driver reports
+        // vendorID 0x10005 (MESA), NOT VK_VENDOR_ID_APPLE, so it must be
+        // detected by driverID or it falls through to the generic rm=1/2.
+        // mul_mat_vec (decode) is memory-bound on AGX; more rows/workgroup
+        // helps. Measured M1 + Llama-3.2-3B Q4_0: tg128 18.5 -> ~20 t/s.
         rm_stdq = 2;
         rm_kq = 4;
     }
