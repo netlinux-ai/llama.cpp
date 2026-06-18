@@ -304,7 +304,10 @@ void main() {
             }
         }
 #else
-        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
+        // roll-BK experiment (xingjianll #24663): drop [[unroll]] on the outer
+        // BK accumulation loop so its body isn't replicated BK/BK_STEP times.
+        // The unrolled body overflows Apple AGX's ~12KB instruction cache.
+        for (uint i = 0; i < BK / BK_STEP; i++) {
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint j = 0; j < TM; j++) {
