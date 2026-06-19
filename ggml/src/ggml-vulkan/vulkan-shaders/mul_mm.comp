@@ -294,7 +294,17 @@ void main() {
         }
         }
 
+        // AGX PROFILING ABLATION: gate the produce->consume barrier. With it OFF
+        // the load and compute phases are no longer serialized (results become
+        // WRONG via a shared-mem race, but timing is valid). The pp512 delta vs
+        // baseline is an UPPER BOUND on what removing the serialization could buy
+        // (double-buffer / ring). Default 0 = correct.
+#ifndef ABLATE_BARRIER_OFF
+#define ABLATE_BARRIER_OFF 0
+#endif
+#if ABLATE_BARRIER_OFF == 0
         barrier();
+#endif
 
         pos_a += BK / LOAD_VEC_A;
         pos_b += BK / LOAD_VEC_B;
