@@ -274,6 +274,14 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
+        // AGX PROFILING ABLATION: repeat the staging (global read + dequant +
+        // shared write) ABLATE_STAGE_REP times per block. Idempotent (same global
+        // -> same shared), so result stays CORRECT; marginal pp512 cost isolates
+        // the staging path. Default 1 = no-op.
+#ifndef ABLATE_STAGE_REP
+#define ABLATE_STAGE_REP 1
+#endif
+        for (uint ablstage = 0; ablstage < ABLATE_STAGE_REP; ablstage++) {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }
@@ -283,6 +291,7 @@ void main() {
 #else
             load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
 #endif
+        }
         }
 
         barrier();
