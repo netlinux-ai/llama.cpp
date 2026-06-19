@@ -291,6 +291,14 @@ void main() {
         pos_b += BK / LOAD_VEC_B;
 
 #ifdef COOPMAT
+        // AGX PROFILING ABLATION: repeat inner compute (coopMatLoad+MulAdd)
+        // ABLATE_COMPUTE_REP times per staged block. Staging (load_*_to_shmem +
+        // barrier) unchanged, so the marginal pp512 cost of REP>1 isolates the
+        // compute path. REP=1 = correct baseline; REP>1 = wrong sums but valid timing.
+#ifndef ABLATE_COMPUTE_REP
+#define ABLATE_COMPUTE_REP 1
+#endif
+        for (uint ablrep = 0; ablrep < ABLATE_COMPUTE_REP; ablrep++) {
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
                 // Load from shared into cache
@@ -302,6 +310,7 @@ void main() {
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
                 }
             }
+        }
         }
 #else
         // roll-BK experiment (xingjianll #24663): drop [[unroll]] on the outer
