@@ -3802,20 +3802,31 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_align =  64;
         s_align =  32;
 
-        // AGX tile-shrink experiment: env-gated override of the medium coopmat
-        // warptile (the only tile Honeykrisp enables for prefill). The per-warp
-        // output tile WM*WN sets the accumulator register count (WM*WN/32 regs/
-        // lane for f32acc); the stock 32x32 -> 32 regs -> 179 GPRs -> 56% occ.
-        // Shrinking WM/WN trades reuse for occupancy + smaller code (i-cache).
+        // AGX tile-shrink: tune the medium coopmat warptile (the only tile
+        // Honeykrisp enables for prefill). The per-warp output tile WM*WN sets
+        // the accumulator register count (WM*WN/32 regs/lane for f32acc). The
+        // stock 32x32 -> 32 regs: the hot q4_0 prefill matmul compiles to 127
+        // GPRs / 832 threads (81% occ) / 18.6KB code. Halving to 32x16 -> 16
+        // regs drops it to 101 GPRs / 1024 threads (full occ) / 10.1KB (now
+        // under the ~12KB i-cache): VERIFIED pp512 153.8 -> 164.0 (+6.7%) on M1,
+        // PPL unchanged (1.0162). Going smaller hurts: 16x16 either doubles
+        // global traffic (32x32 tile, -4.5%) or needs a 512-thread workgroup
+        // (-22%). So 32x16 is the sweet spot, banked as the Honeykrisp default.
         // TM/TN/TK stay at the HW coopmat dims (16x16x16); only BM/BN/WM/WN move.
         // wg_denoms tracks BM/BN so output coverage stays correct (the prior
         // hand-tuned-tile attempt produced garbage by under-covering the output).
-        if (device->coopmat_support && getenv("AGX_MM_WM")) {
+        // AGX_MM_* env vars override for further sweeps.
+        bool agx_mm_honeykrisp = false;
+#if VK_HEADER_VERSION >= 287
+        agx_mm_honeykrisp =
+            device->coopmat_support && device->driver_id == vk::DriverId::eMesaHoneykrisp;
+#endif
+        if (agx_mm_honeykrisp || getenv("AGX_MM_WM")) {
             const uint32_t tm = tm_m, tn = tn_m, tk = tk_m;       // HW coopmat dims
             const uint32_t bm  = getenv("AGX_MM_BM") ? atoi(getenv("AGX_MM_BM")) : 64;
             const uint32_t bn  = getenv("AGX_MM_BN") ? atoi(getenv("AGX_MM_BN")) : 64;
-            const uint32_t wm  = atoi(getenv("AGX_MM_WM"));
-            const uint32_t wn  = getenv("AGX_MM_WN") ? atoi(getenv("AGX_MM_WN")) : wm;
+            const uint32_t wm  = getenv("AGX_MM_WM") ? atoi(getenv("AGX_MM_WM")) : 32;
+            const uint32_t wn  = getenv("AGX_MM_WN") ? atoi(getenv("AGX_MM_WN")) : 16;
             const uint32_t bk  = getenv("AGX_MM_BK") ? atoi(getenv("AGX_MM_BK")) : 16;
             const uint32_t block = (bm / wm) * (bn / wn) * subgroup_size_8;  // WARP=subgroup_size_8
             const uint32_t bk_q = getenv("AGX_MM_BK") ? bk : 32;  // quant path assumes BK=32
