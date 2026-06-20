@@ -3802,6 +3802,33 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_align =  64;
         s_align =  32;
 
+        // AGX tile-shrink experiment: env-gated override of the medium coopmat
+        // warptile (the only tile Honeykrisp enables for prefill). The per-warp
+        // output tile WM*WN sets the accumulator register count (WM*WN/32 regs/
+        // lane for f32acc); the stock 32x32 -> 32 regs -> 179 GPRs -> 56% occ.
+        // Shrinking WM/WN trades reuse for occupancy + smaller code (i-cache).
+        // TM/TN/TK stay at the HW coopmat dims (16x16x16); only BM/BN/WM/WN move.
+        // wg_denoms tracks BM/BN so output coverage stays correct (the prior
+        // hand-tuned-tile attempt produced garbage by under-covering the output).
+        if (device->coopmat_support && getenv("AGX_MM_WM")) {
+            const uint32_t tm = tm_m, tn = tn_m, tk = tk_m;       // HW coopmat dims
+            const uint32_t bm  = getenv("AGX_MM_BM") ? atoi(getenv("AGX_MM_BM")) : 64;
+            const uint32_t bn  = getenv("AGX_MM_BN") ? atoi(getenv("AGX_MM_BN")) : 64;
+            const uint32_t wm  = atoi(getenv("AGX_MM_WM"));
+            const uint32_t wn  = getenv("AGX_MM_WN") ? atoi(getenv("AGX_MM_WN")) : wm;
+            const uint32_t bk  = getenv("AGX_MM_BK") ? atoi(getenv("AGX_MM_BK")) : 16;
+            const uint32_t block = (bm / wm) * (bn / wn) * subgroup_size_8;  // WARP=subgroup_size_8
+            const uint32_t bk_q = getenv("AGX_MM_BK") ? bk : 32;  // quant path assumes BK=32
+            // { BLOCK_SIZE, BM, BN, BK, WM, WN, WMITER, TM, TN, TK, WARP }
+            m_warptile     = { block, bm, bn, bk,   wm, wn, 2, tm, tn, tk, subgroup_size_8 };
+            m_warptile_mmq = { block, bm, bn, bk_q, wm, wn, 2, tm, tn, tk, subgroup_size_8 };
+            m_mmq_wg_denoms = m_wg_denoms = { bm, bn, 1 };
+            m_align = bk;  // aligned variant only pads K (ne10); must be a BK multiple
+            std::cerr << "ggml_vulkan: AGX_MM tile override: BM=" << bm << " BN=" << bn
+                      << " BK=" << bk << " WM=" << wm << " WN=" << wn
+                      << " BLOCK=" << block << " (acc " << (wm*wn/32) << " regs/lane)" << std::endl;
+        }
+
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
             // Disable medium and large matrix multiplication if not enough shared memory is available
