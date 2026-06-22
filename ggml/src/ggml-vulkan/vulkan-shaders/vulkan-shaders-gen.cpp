@@ -468,6 +468,11 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         if (getenv("AGX_HOIST_MM")) {
             base_dict["AGX_HOIST_MM"] = "1";
         }
+        // pt60: direct-global coopMatLoad (skip shared staging, +76% in microbench).
+        // Only activates in the aligned f16 variant inside mul_mm.comp. Env-gated.
+        if (getenv("AGX_DIRECT_GLOBAL")) {
+            base_dict["AGX_DIRECT_GLOBAL"] = "1";
+        }
     }
 #if defined(GGML_VULKAN_COOPMAT2_DECODE_VECTOR_GLSLC_SUPPORT)
     if (coopmat2) {
