@@ -8475,7 +8475,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         quantize_y = false;
     }
 
-    const bool qx_needs_dequant = mmp == nullptr || x_non_contig;
+    // AGX experiment 2026-06-22: q4_K inline dequant emits scattered global i16 gathers in the
+    // matmul K-loop. Force a separate dequant->f16 pass so the matmul runs the clean f16 coopmat
+    // path (coalesced shared loads). Env-gated for A/B.
+    static const bool agx_force_deq = getenv("AGX_FORCE_DEQUANT") != nullptr;
+    const bool qx_needs_dequant = mmp == nullptr || x_non_contig || (agx_force_deq && mmp != nullptr);
     const bool qy_needs_dequant = !quantize_y && ((src1->type != f16_type && !y_f32_kernel) || y_non_contig);
 
     if (qx_needs_dequant) {

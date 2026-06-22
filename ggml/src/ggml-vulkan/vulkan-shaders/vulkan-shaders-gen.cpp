@@ -463,6 +463,11 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
 
     if (coopmat) {
         base_dict["COOPMAT"] = "1";
+        // RECIPE 2026-06-22: hoist all coopMatLoad of an iteration into arrays then
+        // burst the MulAdds (Apple pp512=270 pattern). Env-gated for A/B testing.
+        if (getenv("AGX_HOIST_MM")) {
+            base_dict["AGX_HOIST_MM"] = "1";
+        }
     }
 #if defined(GGML_VULKAN_COOPMAT2_DECODE_VECTOR_GLSLC_SUPPORT)
     if (coopmat2) {

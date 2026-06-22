@@ -251,8 +251,13 @@ void main() {
 #endif
 
 #ifdef COOPMAT
+#ifdef AGX_HOIST_MM
+    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
+    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col];
+#else
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+#endif
     coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
 
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
@@ -318,6 +323,22 @@ void main() {
 #define ABLATE_COMPUTE_REP 1
 #endif
         for (uint ablrep = 0; ablrep < ABLATE_COMPUTE_REP; ablrep++) {
+#ifdef AGX_HOIST_MM
+        // Apple pp512=270 pattern (RECIPE 2026-06-22): hoist ALL fragment loads of
+        // the iteration into arrays first (long live ranges -> RA gives distinct regs
+        // -> post-RA scheduler issues one load block), then a tight MulAdd burst.
+        // Also fixes a redundant reload: cache_b only depends on cm_col, but the
+        // original reloads it per (cm_row,cm_col).
+        [[unroll]] for (uint i = 0; i < BK; i += TK) {
+            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
+                coopMatLoad(cache_a[cm_row], buf_a, (warp_r * WM + cm_row * TM) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
+                coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
+                [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
+                    sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a[cm_row], cache_b[cm_col], sums[cm_col * cms_per_row + cm_row]);
+        }
+#else
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
                 // Load from shared into cache
@@ -330,6 +351,7 @@ void main() {
                 }
             }
         }
+#endif
         }
 #else
         // roll-BK experiment (xingjianll #24663): drop [[unroll]] on the outer
