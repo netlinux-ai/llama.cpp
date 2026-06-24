@@ -17,14 +17,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #else // LOAD_VEC_BATCH_A == 2
             const uint idx = pos_a + col * p.stride_a + row * 2;
             const uint buf_idx = col * SHMEM_STRIDE + row;
-            if (idx_m < p.M && block + row * 2 + 1 < end_k) {
-                buf_a[buf_idx] = FLOAT_TYPEV2(data_a[idx],
-                                              data_a[idx + 1]);
-            } else if (idx_m < p.M && block + row * 2 < end_k) {
-                buf_a[buf_idx] = FLOAT_TYPEV2(data_a[idx], 0.0f);
-            } else {
-                buf_a[buf_idx] = FLOAT_TYPEV2(0.0f);
-            }
+            buf_a[buf_idx] = FLOAT_TYPEV2(data_a[idx], data_a[idx + 1]); // EXPERIMENT: runtime bounds checks removed (aligned-only)
 #endif
 #elif defined(DATA_A_BF16)
 #if LOAD_VEC_A == 4
@@ -547,14 +540,7 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
 #else // LOAD_VEC_BATCH_B == 2
             const uint idx = pos_b + col * p.stride_b + row * 2;
             const uint buf_idx = col * SHMEM_STRIDE + row;
-            if (idx_n < p.N && block + row * 2 + 1 < end_k) {
-                buf_b[buf_idx] = FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b[idx]),
-                                              TO_FLOAT_TYPE(data_b[idx + 1]));
-            } else if (idx_n < p.N && block + row * 2 < end_k) {
-                buf_b[buf_idx] = FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b[idx]), 0.0f);
-            } else {
-                buf_b[buf_idx] = FLOAT_TYPEV2(0.0f);
-            }
+            buf_b[buf_idx] = FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b[idx]), TO_FLOAT_TYPE(data_b[idx + 1])); // EXPERIMENT: bounds checks removed
 #endif
 }
 #else

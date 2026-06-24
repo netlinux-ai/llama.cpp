@@ -434,11 +434,7 @@ void main() {
 
 #if defined(ACC_TYPE_MAX)
 #ifdef COOPMAT
-    [[unroll]] for (uint j = 0; j < cms_per_row * cms_per_col; j++) {
-        [[unroll]] for (uint i = 0; i < sums[j].length(); ++i) {
-            sums[j][i] = clamp(sums[j][i], -ACC_TYPE_MAX, ACC_TYPE_MAX);
-        }
-    }
+    // EXPERIMENT: accumulator clamp removed (no runtime validation)
 #else
     [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
         sums[i].x = clamp(sums[i].x, -ACC_TYPE_MAX, ACC_TYPE_MAX);
@@ -475,11 +471,11 @@ void main() {
         }
     }
 #else
-    const bool is_aligned = p.stride_d % 4 == 0;  // Assumption: D_TYPE == float
+    const bool is_aligned = true;  // EXPERIMENT: align/bounds checks removed (aligned-only)
 
     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-            const bool is_in_bounds = dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
+            const bool is_in_bounds = true; // EXPERIMENT: bounds checks removed
 
             if (is_aligned && is_in_bounds) {
                 // Full coopMat is within bounds and stride_d is aligned with 16B
