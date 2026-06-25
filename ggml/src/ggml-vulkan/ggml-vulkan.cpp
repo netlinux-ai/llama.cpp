@@ -3811,7 +3811,13 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // under the ~12KB i-cache): VERIFIED pp512 153.8 -> 164.0 (+6.7%) on M1,
         // PPL unchanged (1.0162). Going smaller hurts: 16x16 either doubles
         // global traffic (32x32 tile, -4.5%) or needs a 512-thread workgroup
-        // (-22%). So 32x16 is the sweet spot, banked as the Honeykrisp default.
+        // (-22%). [UPDATE 2026-06-25, newer mul_mm.comp:] re-sweep shows the
+        // LARGER WM=64 WN=16 warptile (BM64 BN64 BK16, BLOCK=128, acc 32 regs/lane)
+        // now WINS: VERIFIED pp512 186.5 -> 197.2 (+5.7%), PPL byte-identical
+        // (1.0521) AND test-backend-ops MUL_MAT failing-set byte-identical to
+        // baseline (zero new regressions). So WM default is now 64. (WM64+BM128
+        // measured 207 but FAILED test-backend-ops with 1170 new regressions -- the
+        // classic under-coverage trap that passes one-model PPL; rejected.)
         // TM/TN/TK stay at the HW coopmat dims (16x16x16); only BM/BN/WM/WN move.
         // wg_denoms tracks BM/BN so output coverage stays correct (the prior
         // hand-tuned-tile attempt produced garbage by under-covering the output).
@@ -3825,7 +3831,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const uint32_t tm = tm_m, tn = tn_m, tk = tk_m;       // HW coopmat dims
             const uint32_t bm  = getenv("AGX_MM_BM") ? atoi(getenv("AGX_MM_BM")) : 64;
             const uint32_t bn  = getenv("AGX_MM_BN") ? atoi(getenv("AGX_MM_BN")) : 64;
-            const uint32_t wm  = getenv("AGX_MM_WM") ? atoi(getenv("AGX_MM_WM")) : 32;
+            const uint32_t wm  = getenv("AGX_MM_WM") ? atoi(getenv("AGX_MM_WM")) : 64;
             const uint32_t wn  = getenv("AGX_MM_WN") ? atoi(getenv("AGX_MM_WN")) : 16;
             const uint32_t bk  = getenv("AGX_MM_BK") ? atoi(getenv("AGX_MM_BK")) : 16;
             const uint32_t block = (bm / wm) * (bn / wn) * subgroup_size_8;  // WARP=subgroup_size_8
