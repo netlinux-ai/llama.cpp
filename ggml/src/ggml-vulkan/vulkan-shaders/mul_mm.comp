@@ -67,7 +67,7 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
-#if defined(AGX_DIRECT_GLOBAL) && defined(COOPMAT) && defined(DATA_A_F16) && defined(ALIGNED) && !defined(MUL_MAT_ID)
+#if defined(AGX_DIRECT_GLOBAL) && defined(COOPMAT) && (defined(DATA_A_F16) || defined(DATA_A_Q4_K)) && defined(ALIGNED) && !defined(MUL_MAT_ID)
 // Scalar f16 view of the (dequantized) A weights for direct-global coopMatLoad (microbench
 // pt59: A-direct + B-shared = +43% over full shared staging). A is f16 after AGX_FORCE_DEQUANT;
 // B keeps shared staging (free f32->f16 convert + bounds). Aliases binding 0.
@@ -259,7 +259,10 @@ void main() {
 #endif
 
 #ifdef COOPMAT
-#if defined(AGX_HOIST_MM) || defined(AGX_DG_ACTIVE)
+#if defined(AGX_DG_ACTIVE)
+    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row * (BK / TK)];
+    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col];
+#elif defined(AGX_HOIST_MM)
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col];
 #else
@@ -293,21 +296,35 @@ void main() {
     // AGX hides A's global latency via occupancy. Aligned f16 only -> A row tiles in bounds.
     {
         const uint a_base = batch_idx_a * p.batch_stride_a + (ir * BM + warp_r * WM) * p.stride_a;
+        const uint NI = BK / TK;
         for (uint block = start_k; block < end_k; block += BK) {
+            // A: GLOBAL -> registers FIRST, before any shared write / barrier. AGX
+            // mis-schedules a global coopMatLoad interleaved with shared coopMatLoad
+            // across barrier(); hoisting the global loads out fixes correctness.
+            [[unroll]] for (uint ii = 0; ii < NI; ii++)
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    // clamp the row tile into bounds: a direct global coopMatLoad has no
+                    // bounds check, so an OOB row tile (M not a multiple of BM, e.g. GQA
+                    // attention) would read past the weight buffer -> inf/garbage. OOB
+                    // output rows are masked at the store, so duplicating the last valid
+                    // tile here is harmless and keeps the read in-bounds.
+                    uint rowg = ir * BM + warp_r * WM + cm_row * TM;
+                    rowg = (p.M >= TM) ? min(rowg, p.M - TM) : 0u;
+                    coopMatLoad(cache_a[ii * cms_per_row + cm_row], data_a_sc,
+                                batch_idx_a * p.batch_stride_a + rowg * p.stride_a + block + ii * TK,
+                                p.stride_a, gl_CooperativeMatrixLayoutRowMajor);
+                }
             [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
                 load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
             }
             barrier();
             pos_b += BK / LOAD_VEC_B;
-            [[unroll]] for (uint i = 0; i < BK; i += TK) {
-                const uint k = block + i;
-                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
-                    coopMatLoad(cache_a[cm_row], data_a_sc, a_base + cm_row * TM * p.stride_a + k, p.stride_a, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint ii = 0; ii < NI; ii++) {
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
-                    coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + (ii * TK) / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
                     [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
-                        sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a[cm_row], cache_b[cm_col], sums[cm_col * cms_per_row + cm_row]);
+                        sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a[ii * cms_per_row + cm_row], cache_b[cm_col], sums[cm_col * cms_per_row + cm_row]);
             }
             barrier();
         }
