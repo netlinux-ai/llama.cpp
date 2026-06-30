@@ -1,0 +1,108 @@
+#version 450
+// Dedicated LEAN q4_K coopmat matmul for Asahi/AGX. MULTI-SUBGROUP (cont10):
+// local_size = [32, NSG, 1] -> NSG subgroups stacked in Y. wg[0] stays 32 so the Mesa
+// AGX_DECODE_Q4K gate (workgroup_size[0]==32) fires (stock matmuls are 1D wg[0]=128/256).
+// Each subgroup owns a 16-row band of the BMxBN tile -> NB accumulators each.
+// A = raw q4_K weight (binding0, f16-aliased; Mesa decodes inline, ZERO tax).
+// B = f32 activations [N][K] (binding1). D = f32 output [N][M] (binding2).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#define NSG 4
+#define BM 64
+#define BN 64
+#define NB 4
+#define BK 16
+
+layout(local_size_x_id = 0, local_size_y = NSG, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer A { float16_t data_a_sc[]; };
+layout (binding = 1) readonly  buffer B { float     data_b[]; };
+layout (binding = 2) writeonly buffer D { float      data_d[]; };
+
+layout (push_constant) uniform PC {
+    uint M; uint N; uint K;
+    uint stride_a; uint stride_b; uint stride_d;
+    uint batch_stride_a; uint batch_stride_b; uint batch_stride_d;
+    uint base_work_group_z; uint num_batches;
+    uint k_split;
+    uint ne02; uint ne12; uint broadcast2; uint broadcast3;
+    uint padded_N;
+} p;
+
+shared f16vec2 sB[(BN*BK)/2];
+shared float   stage[16*16];   // boundary-tile staging only (rare); reused per subgroup
+
+void main() {
+    const uint ir = gl_WorkGroupID.x;
+    const uint ic = gl_WorkGroupID.y;
+    const uint batch_idx = gl_WorkGroupID.z + p.base_work_group_z;
+    const uint sg = gl_LocalInvocationID.y;
+    const uint lane = gl_LocalInvocationID.x;
+
+    const uint i13 = batch_idx / p.ne12;
+    const uint i12 = batch_idx % p.ne12;
+    const uint i03 = i13 / p.broadcast3;
+    const uint i02 = i12 / p.broadcast2;
+    const uint batch_idx_a = i03 * p.ne02 + i02;
+
+    const uint tile_m = ir * BM;
+    const uint tile_n = ic * BN;
+    const uint a_batch = batch_idx_a * p.batch_stride_a;
+    const uint b_batch = batch_idx * p.batch_stride_b;
+    const uint d_batch = batch_idx * p.batch_stride_d;
+
+    const uint row0 = tile_m + sg*16;
+    uint rowg = (p.M >= 16u) ? min(row0, p.M - 16u) : 0u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NB];
+    [[unroll]] for (int j = 0; j < NB; j++)
+        acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    const uint nthreads = 32u * NSG;
+    const uint tflat = sg*32u + lane;
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        for (uint i = tflat; i < BK*BN; i += nthreads) {
+            uint kk = i / BN, cc = i % BN;
+            uint si = cc*BK + kk;
+            uint n = tile_n + cc;
+            float16_t v = (n < p.N) ? float16_t(data_b[b_batch + n*p.stride_b + (k0+kk)]) : float16_t(0.0);
+            sB[si>>1][si&1] = v;
+        }
+        barrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+        coopMatLoad(ma, data_a_sc, a_batch + rowg*p.stride_a + k0, p.stride_a, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (int j = 0; j < NB; j++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+            coopMatLoad(mb, sB, (j*16)*(BK/2), BK/2, gl_CooperativeMatrixLayoutColumnMajor);
+            acc[j] = coopMatMulAdd(ma, mb, acc[j]);
+        }
+        barrier();
+    }
+
+    const uint m0 = tile_m + sg*16;
+    // Fast path: whole 16-row band x BN is in-bounds (true for all 64-aligned model tiles).
+    if (m0 + 16u <= p.M && tile_n + BN <= p.N) {
+        [[unroll]] for (int j = 0; j < NB; j++)
+            coopMatStore(acc[j], data_d, d_batch + (tile_n + j*16)*p.stride_d + m0, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+    } else {
+        // Rare boundary path: one column-tile at a time through small shared scratch.
+        [[unroll]] for (int j = 0; j < NB; j++) {
+            uint n0 = tile_n + j*16;
+            coopMatStore(acc[j], stage, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupBarrier();
+            for (uint t = lane; t < 256u; t += 32u) {
+                uint rr = t % 16u, cc = t / 16u;
+                uint m = m0 + rr, n = n0 + cc;
+                if (m < p.M && n < p.N)
+                    data_d[d_batch + n*p.stride_d + m] = stage[cc*16u + rr];
+            }
+            subgroupBarrier();
+        }
+    }
+}
