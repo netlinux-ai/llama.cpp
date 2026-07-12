@@ -465,6 +465,20 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         base_dict["COOPMAT"] = "1";
         // RECIPE 2026-06-22: hoist all coopMatLoad of an iteration into arrays then
         // burst the MulAdds (Apple pp512=270 pattern). Env-gated for A/B testing.
+        if (getenv("AGX_UNROLL_BK")) {
+            base_dict["AGX_UNROLL_BK"] = "1";
+        }
+        if (getenv("ABLATE_COMPUTE_REP")) {
+            base_dict["ABLATE_COMPUTE_REP"] = getenv("ABLATE_COMPUTE_REP");
+        }
+        if (getenv("ABLATE_BSTAGE_OFF")) { base_dict["ABLATE_BSTAGE_OFF"] = "1"; }
+        if (getenv("ABLATE_ASTAGE_OFF")) { base_dict["ABLATE_ASTAGE_OFF"] = "1"; }
+        if (getenv("ABLATE_BARRIER_OFF")) {
+            base_dict["ABLATE_BARRIER_OFF"] = getenv("ABLATE_BARRIER_OFF");
+        }
+        if (getenv("AGX_MULADD_OFF")) { base_dict["AGX_MULADD_OFF"] = "1"; }
+        if (getenv("AGX_SHPAD")) { base_dict["AGX_SHPAD"] = getenv("AGX_SHPAD"); }
+        if (getenv("ABLATE_STAGE_REP")) { base_dict["ABLATE_STAGE_REP"] = getenv("ABLATE_STAGE_REP"); }
         if (getenv("AGX_HOIST_MM")) {
             base_dict["AGX_HOIST_MM"] = "1";
         }
@@ -608,12 +622,19 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         // don't generate f32 variants for coopmat2
         if (!coopmat2) {
             string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx,              source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a_unaligned},                           {"B_TYPE", "float"},            {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
-            string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx + "_aligned", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a},           {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"ALIGNED", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            // AGX: q4_K aligned coopmat slot (B=f32, the variant ggml actually dispatches) from LEAN shader
+            std::string src_aligned_f32 = source_name;
+            if (coopmat && tname == "q4_k" && getenv("AGX_Q4K_LEAN")) src_aligned_f32 = "mul_mm_q4k_agx.comp";
+            string_to_spv(shader_name + "_" + tname + "_f32" + dot2_sfx + "_aligned", src_aligned_f32, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a},           {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"ALIGNED", "1"}}), fp16, coopmat, coopmat2, f16acc);
         }
 
         if (tname != "f16" && tname != "f32") {
             string_to_spv(shader_name + "_" + tname + "_f16" + dot2_sfx,              source_name,  merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a_unaligned},                           {"B_TYPE", "float16_t"},        {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
-            string_to_spv(shader_name + "_" + tname + "_f16" + dot2_sfx + "_aligned", source_name,  merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a},           {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"ALIGNED", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            // AGX: compile the q4_K aligned coopmat slot from the LEAN dedicated shader
+            // (mul_mm.comp DG path miscompiles the inline decode). Same pipeline name.
+            std::string src_aligned_f16 = source_name;
+            if (coopmat && tname == "q4_k" && getenv("AGX_Q4K_LEAN")) src_aligned_f16 = "mul_mm_q4k_agx.comp";
+            string_to_spv(shader_name + "_" + tname + "_f16" + dot2_sfx + "_aligned", src_aligned_f16,  merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", load_vec_a},           {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"ALIGNED", "1"}}), fp16, coopmat, coopmat2, f16acc);
         }
 
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)

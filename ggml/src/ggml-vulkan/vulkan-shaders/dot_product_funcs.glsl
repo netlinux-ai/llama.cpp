@@ -16,8 +16,12 @@ ACC_TYPE dot_product(f16vec2 a, f16vec2 b, ACC_TYPE acc) {
 #else
 
 ACC_TYPE dot_product(FLOAT_TYPEV4 a, FLOAT_TYPEV4 b, ACC_TYPE acc) {
-    return fma(ACC_TYPE(a.x), ACC_TYPE(b.x), fma(ACC_TYPE(a.y), ACC_TYPE(b.y),
-           fma(ACC_TYPE(a.z), ACC_TYPE(b.z), fma(ACC_TYPE(a.w), ACC_TYPE(b.w), acc))));
+    // AGX ILP: two independent 2-deep fma chains (tree) instead of a 4-deep serial
+    // chain, so the two halves issue in parallel to hide fma latency. Same terms,
+    // different assoc (fp rounding differs -> validate PPL/oracle).
+    ACC_TYPE c0 = fma(ACC_TYPE(a.x), ACC_TYPE(b.x), acc);
+    ACC_TYPE c1 = fma(ACC_TYPE(a.y), ACC_TYPE(b.y), fma(ACC_TYPE(a.z), ACC_TYPE(b.z), fma(ACC_TYPE(a.w), ACC_TYPE(b.w), ACC_TYPE(0.0))));
+    return c0 + c1;
 }
 
 ACC_TYPE dot_product(FLOAT_TYPEV2 a, FLOAT_TYPEV2 b, ACC_TYPE acc) {

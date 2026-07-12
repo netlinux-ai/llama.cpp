@@ -3730,11 +3730,13 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         s_align =  32;
     } else {
         // Matrix cores require different warp group sizes
-        const uint32_t tm_l = device->coopmat_support ? device->coopmat_m : 4;
-        const uint32_t tm_m = device->coopmat_support ? device->coopmat_m : 4;
+        const uint32_t agx_tm_e = getenv("AGX_TM") ? (uint32_t)atoi(getenv("AGX_TM")) : 0;
+        const uint32_t agx_tn_e = getenv("AGX_TN") ? (uint32_t)atoi(getenv("AGX_TN")) : 0;
+        const uint32_t tm_l = device->coopmat_support ? device->coopmat_m : (agx_tm_e ? agx_tm_e : 4);
+        const uint32_t tm_m = device->coopmat_support ? device->coopmat_m : (agx_tm_e ? agx_tm_e : 4);
         const uint32_t tm_s = device->coopmat_support ? device->coopmat_m : 2;
-        const uint32_t tn_l = device->coopmat_support ? device->coopmat_n : 4;
-        const uint32_t tn_m = device->coopmat_support ? device->coopmat_n : 2;
+        const uint32_t tn_l = device->coopmat_support ? device->coopmat_n : (agx_tn_e ? agx_tn_e : 4);
+        const uint32_t tn_m = device->coopmat_support ? device->coopmat_n : (agx_tn_e ? agx_tn_e : 2);
         const uint32_t tn_s = device->coopmat_support ? device->coopmat_n : 2;
         const uint32_t tk_l = device->coopmat_support ? device->coopmat_k : 1;
         const uint32_t tk_m = device->coopmat_support ? device->coopmat_k : 1;
@@ -3749,6 +3751,29 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         l_warptile_mmq = { 128,             128, 128, 32, subgroup_size_8 * 2, 64, 2, tm_l, tn_l, tk_l, subgroup_size_8 };
         m_warptile_mmq = { 128,              64,  64, 32, subgroup_size_8,     32, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
         s_warptile_mmq = { subgroup_size_32, 32,  32, 32, s_warptile_wm,       32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
+
+        /* AGX register-blocking (2026-07-11): default scalar tile WNITER =
+         * (WM*WN)/(WARP*TM*TN*WMITER) = 16/(TM*TN) (WM=WN=32,WMITER=2,WARP=32), so
+         * TM*TN>16 -> WNITER=0 -> zero coverage -> garbage (the blocker). A consistent
+         * config keeps WNITER a positive integer with full coverage: TM=8,TN=4,WMITER=1,
+         * WM=WN=32,WARP=32 -> WNITER = 1024/(32*32) = 1, 32 f32 acc/thread. */
+        if (getenv("AGX_REGBLOCK")) {
+            const uint32_t rtm = getenv("AGX_TM") ? (uint32_t)atoi(getenv("AGX_TM")) : 8;
+            const uint32_t rtn = getenv("AGX_TN") ? (uint32_t)atoi(getenv("AGX_TN")) : 2;
+            const uint32_t rwi = getenv("AGX_WMITER") ? (uint32_t)atoi(getenv("AGX_WMITER")) : 2;
+            const uint32_t rwm = getenv("AGX_WM") ? (uint32_t)atoi(getenv("AGX_WM")) : 32;
+            const uint32_t rwn = getenv("AGX_WN") ? (uint32_t)atoi(getenv("AGX_WN")) : 32;
+            const uint32_t rbm = getenv("AGX_BM") ? (uint32_t)atoi(getenv("AGX_BM")) : 64;
+            const uint32_t rbn = getenv("AGX_BN") ? (uint32_t)atoi(getenv("AGX_BN")) : 64;
+            const uint32_t rblock = (rbm/rwm)*(rbn/rwn)*32u;
+            m_warptile = m_warptile_mmq = { rblock, rbm, rbn, 32, rwm, rwn, rwi, rtm, rtn, 1, 32 };
+            m_mmq_wg_denoms = m_wg_denoms = { rbm, rbn, 1 };
+            const uint32_t wniter = (rwm*rwn)/(32u*rtm*rtn*rwi);
+            std::cerr << "ggml_vulkan: AGX_REGBLOCK BM=" << rbm << " BN=" << rbn << " WM=" << rwm
+                      << " WN=" << rwn << " WMITER=" << rwi << " TM=" << rtm << " TN=" << rtn
+                      << " BLOCK=" << rblock << " WNITER=" << wniter << " acc=" << (rtm*rtn*rwi*wniter)
+                      << "/thread" << std::endl;
+        }
 
         // (Prefill matmul tile tuning explored but reverted: the only "faster" tiles
         //  under-covered the output and produced garbage — verified via generation.
@@ -3847,6 +3872,15 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             std::cerr << "ggml_vulkan: AGX_MM tile override: BM=" << bm << " BN=" << bn
                       << " BK=" << bk << " WM=" << wm << " WN=" << wn
                       << " BLOCK=" << block << " (acc " << (wm*wn/32) << " regs/lane)" << std::endl;
+            if (getenv("AGX_MM_FORCE1")) {
+                // Force only the QUANT (mmq) coopmat tiles to single-warp 64/64 so the
+                // q4_K LEAN pipeline gets wg_denoms {64,64,1}. Leave f16/f32 (attention)
+                // warptiles at their default MULTI-warp config -- forcing those to
+                // single-warp corrupts attention (PPL blew up). Quants share the mmq tile.
+                l_warptile_mmq = s_warptile_mmq = m_warptile_mmq;
+                l_mmq_wg_denoms = s_mmq_wg_denoms = m_mmq_wg_denoms;
+                std::cerr << "ggml_vulkan: AGX_MM_FORCE1: quant(mmq) tiles single-warp" << std::endl;
+            }
         }
 
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
@@ -4254,7 +4288,26 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             CREATE_MM2(GGML_TYPE_Q2_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q2_K], matmul_q2_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, );
             CREATE_MM2(GGML_TYPE_Q3_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q3_K], matmul_q3_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, );
+            {
+            // q4_K LEAN: single-warp 64x64 tile ONLY for q4_K (its decode shader is
+            // single-warp-correct; multi-warp miscompiles). Save/restore so q5_K/q6_K
+            // keep their correct default multi-warp tiles.
+            std::vector<uint32_t> _svl=l_warptile_mmq,_svm=m_warptile_mmq,_svs=s_warptile_mmq;
+            std::array<uint32_t,3> _sdl=l_mmq_wg_denoms,_sdm=m_mmq_wg_denoms,_sds=s_mmq_wg_denoms;
+            uint32_t _sal=l_align,_sam=m_align,_sas=s_align;
+            if (getenv("AGX_Q4K_LEAN")) {
+                std::vector<uint32_t> _sw = { (uint32_t)subgroup_size_8, 64u, 64u, 32u, 64u, 64u, 2u, 16u, 16u, 16u, (uint32_t)subgroup_size_8 };
+                l_warptile_mmq = m_warptile_mmq = s_warptile_mmq = _sw;
+                l_mmq_wg_denoms = m_mmq_wg_denoms = s_mmq_wg_denoms = std::array<uint32_t,3>{64u,64u,1u};
+                l_align = m_align = s_align = 16u;
+            }
             CREATE_MM2(GGML_TYPE_Q4_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q4_K], matmul_q4_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, );
+            if (getenv("AGX_Q4K_LEAN")) {
+                l_warptile_mmq=_svl; m_warptile_mmq=_svm; s_warptile_mmq=_svs;
+                l_mmq_wg_denoms=_sdl; m_mmq_wg_denoms=_sdm; s_mmq_wg_denoms=_sds;
+                l_align=_sal; m_align=_sam; s_align=_sas;
+            }
+            }
             CREATE_MM2(GGML_TYPE_Q5_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q5_K], matmul_q5_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, );
             CREATE_MM2(GGML_TYPE_Q6_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q6_K], matmul_q6_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, );
             CREATE_MM2(GGML_TYPE_IQ1_S,   pipeline_dequant_mul_mat_mat[GGML_TYPE_IQ1_S],   matmul_iq1_s_f32,   mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, );
@@ -7995,6 +8048,11 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     if (disable_split_k) {
         return 1;
     }
+    // q4_K LEAN single-warp pipeline (wg_denoms 64x64) does not implement split_k
+    // (it always reduces the full K to data_d, not the split_k buffer). Force 1.
+    if (getenv("AGX_Q4K_LEAN") && pipeline->wg_denoms[0] == 64 && pipeline->wg_denoms[1] == 64) {
+        return 1;
+    }
 
     uint32_t split_k = 1;
     if (ctx->device->shader_core_count != 0 && m >= pipeline->wg_denoms[0] && n >= pipeline->wg_denoms[1]) {
@@ -8098,6 +8156,28 @@ static void ggml_vk_matmul(
             uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
             const vk_mat_mat_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, padded_n };
+            static const bool agx_apple_mm_d = getenv("GGML_VK_APPLE_MM") != nullptr;
+            if (agx_apple_mm_d && pipeline->name.find("_q4_k_f32") != std::string::npos &&
+                (m % 64) == 0 && (n % 32) == 0) {
+                // Apple kernel geometry: grid = (n/32, m/64, batch), tg = 32x4x1.
+                // dispatch_pipeline divides elements by wg_denoms; pass groups directly
+                // by pre-multiplying with this pipeline's denoms.
+                const uint32_t gx = (n / 32) * pipeline->wg_denoms[0];
+                const uint32_t gy = (m / 64) * pipeline->wg_denoms[1];
+                if (getenv("AGX_APPLE_DBG")) fprintf(stderr,
+                    "[APPLE_DBG] pipe=%s m=%u n=%u k=%u stride_a=%u stride_b=%u stride_d=%u bsa=%u bsb=%u bsd=%u padN=%u wgd=%u,%u,%u -> grid(%u,%u)\n",
+                    pipeline->name.c_str(), m, n, k, stride_a, stride_b, stride_d,
+                    batch_stride_a, batch_stride_b, batch_stride_d, padded_n,
+                    pipeline->wg_denoms[0], pipeline->wg_denoms[1], pipeline->wg_denoms[2],
+                    gx/pipeline->wg_denoms[0], gy/pipeline->wg_denoms[1]);
+                if (getenv("AGX_SWAP_GRID"))
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d }, pc, { gy, gx, groups_z });
+                else
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d }, pc, { gx, gy, groups_z });
+                base_work_group_z += groups_z;
+                continue;
+            }
+            if (getenv("AGX_Q4K_DBG") && pipeline->wg_denoms[0]==64 && pipeline->wg_denoms[1]==64) { static int _n=0; if(_n++<4) fprintf(stderr, "Q4KDBG pipe=%s m=%u n=%u k=%u sa=%u sb=%u sd=%u bsa=%u bsb=%u bsd=%u batch=%u ne02=%u ne12=%u bc2=%u bc3=%u padN=%u\n", pipeline->name.c_str(), m,n,k,stride_a,stride_b,stride_d,batch_stride_a,batch_stride_b,batch_stride_d,batch,ne02,ne12,broadcast2,broadcast3,padded_n); }
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d }, pc, { m, n, groups_z });
             base_work_group_z += groups_z;
         }
@@ -8488,8 +8568,21 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // matmul K-loop. Force a separate dequant->f16 pass so the matmul runs the clean f16 coopmat
     // path (coalesced shared loads). Env-gated for A/B.
     static const bool agx_force_deq = getenv("AGX_FORCE_DEQUANT") != nullptr;
+    // GGML_VK_APPLE_MM: keep A as raw q4_K and B as raw f32 so the Apple transplant
+    // kernel (spliced via AGX_MAIN_OVERRIDE key) sees its native operand formats.
+    // Only exact-tile 2D shapes: m%64==0, n%32==0, k%256==0, no batch broadcast.
+    static const bool agx_apple_mm = getenv("GGML_VK_APPLE_MM") != nullptr;
+    const bool apple_mm_shape = agx_apple_mm && src0->type == GGML_TYPE_Q4_K &&
+        src1->type == GGML_TYPE_F32 && !x_non_contig && !y_non_contig &&
+        (ne01 % 64) == 0 && (ne11 % 32) == 0 && (ne10 % 256) == 0 &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1;
+    if (apple_mm_shape) {
+        quantize_y = false;
+        mmp = ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, GGML_TYPE_F32, (ggml_prec)dst->op_params[0]);
+        GGML_ASSERT(mmp != nullptr && "APPLE_MM: no q4_K x f32 mul_mm pipeline");
+    }
     const bool qx_needs_dequant = mmp == nullptr || x_non_contig ||
-        (agx_force_deq && mmp != nullptr && ggml_is_quantized(src0->type));
+        (!apple_mm_shape && agx_force_deq && mmp != nullptr && ggml_is_quantized(src0->type));
     const bool qy_needs_dequant = !quantize_y && ((src1->type != f16_type && !y_f32_kernel) || y_non_contig);
 
     if (qx_needs_dequant) {
@@ -8518,7 +8611,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
     const uint64_t d_ne = ggml_nelements(dst);
 
-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
+    const uint32_t split_k = apple_mm_shape ? 1 : ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
 
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
