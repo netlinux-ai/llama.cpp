@@ -135,8 +135,7 @@ layout (constant_id = 3) const uint BK = 16;  // Assumed to be 32 if working wit
 #endif
 
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
-#define BN_PAD (BN + 4)
-shared FLOAT_TYPEV2 buf_b[SHMEM_STRIDE * BN_PAD];  // K-major (bvec2): [k][n], n contiguous
+shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 
 #define NUM_WARPS (BLOCK_SIZE / WARP)
 
@@ -305,7 +304,7 @@ void main() {
                 [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
                     coopMatLoad(cache_a[cm_row], data_a_sc, a_base + cm_row * TM * p.stride_a + k, p.stride_a, gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
-                    coopMatLoad(cache_b[cm_col], buf_b, (i / 2) * BN_PAD + (warp_c * WN + cm_col * TN), BN_PAD, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
                     [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
                         sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a[cm_row], cache_b[cm_col], sums[cm_col * cms_per_row + cm_row]);
@@ -369,7 +368,7 @@ void main() {
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
                 coopMatLoad(cache_a[cm_row], buf_a, (warp_r * WM + cm_row * TM) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
-                coopMatLoad(cache_b[cm_col], buf_b, (i / 2) * BN_PAD + (warp_c * WN + cm_col * TN), BN_PAD, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++)
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++)
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a[cm_row], cache_b[cm_col], sums[cm_col * cms_per_row + cm_row]);
@@ -381,7 +380,7 @@ void main() {
                 coopMatLoad(cache_a, buf_a, (warp_r * WM + cm_row * TM) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-                    coopMatLoad(cache_b, buf_b, (i / 2) * BN_PAD + (warp_c * WN + cm_col * TN), BN_PAD, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
                 }
@@ -409,10 +408,10 @@ void main() {
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
                 #if defined(DATA_A_F32) || defined(DATA_A_F16)
-                    cache_b.xy = buf_b[(2 * i    ) * BN_PAD + (warp_c * WN + wsic * WSUBN + tiwc * TN + cc)];
-                    cache_b.zw = buf_b[(2 * i + 1) * BN_PAD + (warp_c * WN + wsic * WSUBN + tiwc * TN + cc)];
+                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
+                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];
                 #else
-                    cache_b = buf_b[i * BN_PAD + (warp_c * WN + wsic * WSUBN + tiwc * TN + cc)];
+                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
                 #endif
 
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
