@@ -468,6 +468,24 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         if (getenv("AGX_HOIST_MM")) {
             base_dict["AGX_HOIST_MM"] = "1";
         }
+        if (getenv("ABLATE_BARRIER_OFF")) {
+            base_dict["ABLATE_BARRIER_OFF"] = getenv("ABLATE_BARRIER_OFF");
+        }
+        if (getenv("ABLATE_STAGE_REP")) {
+            base_dict["ABLATE_STAGE_REP"] = getenv("ABLATE_STAGE_REP");
+        }
+        if (getenv("ABLATE_COMPUTE_REP")) {
+            base_dict["ABLATE_COMPUTE_REP"] = getenv("ABLATE_COMPUTE_REP");
+        }
+        if (getenv("AGX_KSPLIT")) {
+            base_dict["AGX_KSPLIT"] = "1";
+        }
+        if (getenv("AGX_SKIP_DEQUANT")) {
+            base_dict["AGX_SKIP_DEQUANT"] = "1";
+        }
+        if (getenv("AGX_MIN_DEQUANT")) {
+            base_dict["AGX_MIN_DEQUANT"] = "1";
+        }
         // pt60: direct-global coopMatLoad (skip shared staging, +76% in microbench).
         // Only activates in the aligned f16 variant inside mul_mm.comp. Env-gated.
         if (getenv("AGX_DIRECT_GLOBAL")) {
@@ -788,6 +806,7 @@ void process_shaders() {
 
     string_to_spv("cpy_f32_f32", "copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("cpy_f32_f16", "copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
+    string_to_spv("mul_mm_lean_dg", "mul_mm_lean_dg.comp", {}, true, true);  // AGX route-b lean f16 GEMM (log255)
     string_to_spv("cpy_f16_f16", "copy.comp", {{"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}});
     string_to_spv("cpy_f16_f32", "copy.comp", {{"A_TYPE", "float16_t"}, {"D_TYPE", "float"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}});
     string_to_spv("cpy_f32_bf16","copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}});

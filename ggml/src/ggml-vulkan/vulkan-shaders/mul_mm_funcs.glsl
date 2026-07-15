@@ -191,6 +191,23 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
             const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_A / 2;
 
+#ifdef AGX_SKIP_DEQUANT
+#ifdef AGX_MIN_DEQUANT
+            // keep data_a loads LIVE, skip only the scale/min unpack math
+            const uint ib_m = idx / 64;
+            const uint b_m  = ((idx % 64) * 2 % 32) / 16;
+            const uint qsi_m = ((idx % 64) * 2 / 32) * 32 + ((idx % 64) * 2 % 16) * 2;
+            const vec2 loadd_m = vec2(data_a[ib_m].dm);
+            const vec4 q_m = vec4(unpack8((data_a_packed32[ib_m].qs[qsi_m / 4] >> (b_m * 4)) & 0x0F0F0F0F));
+            buf_a[buf_idx    ] = FLOAT_TYPEV2(loadd_m.x * q_m.x, loadd_m.x * q_m.y);
+            buf_a[buf_idx + 1] = FLOAT_TYPEV2(loadd_m.x * q_m.z, loadd_m.x * q_m.w);
+            return;
+#else
+            buf_a[buf_idx    ] = FLOAT_TYPEV2(0.0078125);
+            buf_a[buf_idx + 1] = FLOAT_TYPEV2(0.0078125);
+            return;
+#endif
+#endif
             const uint ib = idx / 64;                  // 4 values per idx
             const uint iqs = (idx % 64) * 2;           // 0,2,4..126
 

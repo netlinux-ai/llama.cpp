@@ -766,6 +766,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_quantize_q8_1_x4;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mul_mm_lean_dg;  // AGX route-b lean f16 GEMM (log256)
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -4876,6 +4877,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
+    if (device->coopmat_support) {
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mm_lean_dg, "mul_mm_lean_dg", mul_mm_lean_dg_cm1_len, mul_mm_lean_dg_cm1_data, "main", 3, sizeof(vk_mat_mat_push_constants), {256, 64, 1}, {}, 1, false);  // AGX route-b (log256)
+        if (getenv("AGX_LEAN_DG")) fprintf(stderr, "[LEANDBG] created pipeline_mul_mm_lean_dg=%p\n", (void*)device->pipeline_mul_mm_lean_dg.get());
+    }
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_K], "dequant_q5_k", dequant_q5_k_len, dequant_q5_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q6_K], "dequant_q6_k", dequant_q6_k_len, dequant_q6_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_IQ1_S],   "dequant_iq1_s",   dequant_iq1_s_len,   dequant_iq1_s_data,   "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -6256,6 +6261,10 @@ static vk_device ggml_vk_get_device(size_t idx) {
 #endif
             }
 
+            if (getenv("AGX_COOPMAT_8") && device->coopmat_m != 0) {
+                device->coopmat_m = 8; device->coopmat_n = 8; device->coopmat_k = 8;
+                GGML_LOG_DEBUG("ggml_vulkan: AGX_COOPMAT_8: forced 8x8x8\n");
+            }
             if (device->coopmat_m == 0 || !device->coopmat_acc_f32_support) {
                 // No suitable matmul mode found
                 GGML_LOG_DEBUG("ggml_vulkan: WARNING: No suitable matrix core mode found. Disabling matrix cores.\n");
@@ -7047,6 +7056,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_pipeline(ggml_backend_vk_conte
         return prec == GGML_PREC_DEFAULT ? ctx->device->pipeline_dequant_mul_mat_mat_f16[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat_f16[src0_type].f32acc;
     }
     if (ctx->device->coopmat_support) {
+        if (getenv("AGX_FORCE_F16ACC") && ctx->device->coopmat_acc_f16_support) return ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f16acc;
         return (ctx->device->fp16 && ctx->device->coopmat_acc_f16_support && prec == GGML_PREC_DEFAULT) ? ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f32acc;
     }
     return (ctx->device->fp16 && prec == GGML_PREC_DEFAULT) ? ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f16acc : ctx->device->pipeline_dequant_mul_mat_mat[src0_type].f32acc;
@@ -8471,9 +8481,15 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // If src0 is BF16, try to use a BF16 x BF16 multiply
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
-    const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && !y_non_contig;
+    // AGX route-b (log257): the lean pipeline reads B as f16, so force B->f16 conversion (disable the f32-B kernel)
+    // when AGX_LEAN_DG + quantized src0. The default f16 pipeline also accepts f16 B, so the fallback stays correct.
+    static const bool agx_lean_dg_env = getenv("AGX_LEAN_DG") != nullptr;
+    // AGX route-b: only aligned q4_K matmuls actually use the lean pipeline; restrict ALL lean-path
+    // side effects (force B->f16, B-conv, padded_n) to these so non-aligned shapes keep default (correct) behavior.
+    const bool agx_lean_eligible = agx_lean_dg_env && ggml_is_quantized(src0->type) && (ne01 % 256 == 0) && (ne11 % 64 == 0) && (ne10 % 16 == 0);
+    const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && !y_non_contig && !agx_lean_eligible;
 
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0;
+    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && !agx_lean_eligible;
 
     // Check for mmq first
     vk_matmul_pipeline mmp = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : nullptr;
@@ -8497,8 +8513,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         mmp = ggml_vk_get_mul_mat_mat_pipeline(ctx, f16_type, y_f32_kernel ? GGML_TYPE_F32 : f16_type, (ggml_prec)dst->op_params[0]);
     }
 
-    // Not implemented
-    GGML_ASSERT(y_non_contig || !qy_needs_dequant);  // NOLINT
+    // Not implemented (relaxed for AGX route-b: contiguous-B dequant->f16 IS handled by prealloc_y below, log258)
+    GGML_ASSERT(y_non_contig || !qy_needs_dequant || agx_lean_dg_env);  // NOLINT
 
     const ggml_type effective_src1_type = quantize_y ? GGML_TYPE_Q8_1 : (y_f32_kernel ? GGML_TYPE_F32 : src1->type);
 
@@ -8512,13 +8528,26 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
-    uint32_t padded_n = qy_needs_dequant ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
+    uint32_t padded_n = agx_lean_eligible ? (uint32_t)ne11 : (qy_needs_dequant ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11);
     const uint64_t x_ne = ggml_nelements(src0);
     // 128 elements per Q8_1 x4 block
     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
     const uint64_t d_ne = ggml_nelements(dst);
 
     const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline);
+    // AGX route-b (log256): swap in the lean pure-DG f16-acc register-blocked GEMM (Apple-parity 1.68) for the
+    // dequant->f16 q4_K path. Guarded: single-pass, f16 A, tile-aligned dims (this model: M%256,N%64,K%16 all 0).
+    static const bool agx_lean_dg = getenv("AGX_LEAN_DG") != nullptr;
+    if (agx_lean_dg && split_k == 1 && qx_needs_dequant && ctx->device->pipeline_mul_mm_lean_dg &&
+        (qx_needs_dequant ? f16_type : src0->type) == GGML_TYPE_F16 &&
+        ne01 % 256 == 0 && ne11 % 64 == 0 && ne10 % 16 == 0) {
+        pipeline = ctx->device->pipeline_mul_mm_lean_dg;
+        fprintf(stderr, "[LEANDBG] LEAN SELECTED m=%d n=%d k=%d stride_d=%d padded_n=%d wg=%d,%d,%d split_k=%d qxdeq=%d\n",
+            (int)ne01,(int)ne11,(int)ne10,(int)stride_d,(int)padded_n,(int)pipeline->wg_denoms[0],(int)pipeline->wg_denoms[1],(int)pipeline->wg_denoms[2],(int)split_k,(int)qx_needs_dequant);
+    } else if (agx_lean_dg && qx_needs_dequant && ggml_is_quantized(src0->type)) {
+        fprintf(stderr, "[LEANDBG] LEAN SKIPPED m=%d n=%d k=%d split_k=%d hasP=%d f16ok=%d\n",
+            (int)ne01,(int)ne11,(int)ne10,(int)split_k,(int)(ctx->device->pipeline_mul_mm_lean_dg!=nullptr),(int)((qx_needs_dequant?f16_type:src0->type)==GGML_TYPE_F16));
+    }
 
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
@@ -8646,6 +8675,19 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ctx->prealloc_y_last_tensor_used = src1;
             ctx->prealloc_y_last_decode_vector_staging = false;
         }
+    }
+    static const bool agx_lean_nobconv = getenv("AGX_LEAN_NOBCONV") != nullptr;
+    if (agx_lean_eligible && !y_non_contig && qy_needs_dequant && !quantize_y && !agx_lean_nobconv) {
+        // AGX route-b: no upstream branch converts CONTIGUOUS f32 B into the f16 prealloc_y the lean kernel reads.
+        // Do it here (element-wise f32->f16 over src1's real elements; padding rows n>=ne11 are never read).
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const std::vector<uint32_t> pc_y = { (uint32_t)ne11, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)(ggml_nelements(src1)) };
+        ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_1,
+            { vk_subbuffer{ d_Qy, qy_buf_offset, qy_sz }, vk_subbuffer{ d_Y, 0, y_sz } },
+            pc_y, { (uint32_t)(ggml_nelements(src1)), 1, 1});
+        ggml_vk_sync_buffers(ctx, subctx);
     }
     if (quantize_y) {
         if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||

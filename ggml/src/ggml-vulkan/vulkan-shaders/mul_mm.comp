@@ -267,9 +267,15 @@ void main() {
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
 #endif
     coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
+#ifdef AGX_KSPLIT
+    coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums_b[cms_per_row * cms_per_col];
+#endif
 
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
         sums[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+#ifdef AGX_KSPLIT
+        sums_b[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+#endif
     }
 #else
     ACC_TYPEV2 sums[WMITER * TM * WNITER * TN/2];
@@ -382,7 +388,14 @@ void main() {
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
                     coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 
+#ifdef AGX_KSPLIT
+                    if (((i / TK) & 1u) == 0u)
+                        sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+                    else
+                        sums_b[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums_b[cm_col * cms_per_row + cm_row]);
+#else
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+#endif
                 }
             }
         }
@@ -431,6 +444,12 @@ void main() {
         barrier();
     }
 #endif // AGX_DG_ACTIVE
+
+#ifdef AGX_KSPLIT
+    [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
+        sums[i] = sums[i] + sums_b[i];
+    }
+#endif
 
 #if defined(ACC_TYPE_MAX)
 #ifdef COOPMAT
