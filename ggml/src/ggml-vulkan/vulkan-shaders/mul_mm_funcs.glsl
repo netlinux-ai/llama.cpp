@@ -530,10 +530,22 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
             const uint idx = pos_b + col * p.stride_b / LOAD_VEC_B + row;
             const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_B / 2;
             FLOAT_TYPEV8 bb = FLOAT_TYPEV8(data_b[idx]);
+#ifdef COOPMAT
+            // AGX transpose-B (aligned f16 hot path): scatter 8 K-values into K-major, N-contiguous buf_bT
+            buf_bT[(row * 8 + 0) * NSTRIDE_B + col] = bb[0].x;
+            buf_bT[(row * 8 + 1) * NSTRIDE_B + col] = bb[0].y;
+            buf_bT[(row * 8 + 2) * NSTRIDE_B + col] = bb[0].z;
+            buf_bT[(row * 8 + 3) * NSTRIDE_B + col] = bb[0].w;
+            buf_bT[(row * 8 + 4) * NSTRIDE_B + col] = bb[1].x;
+            buf_bT[(row * 8 + 5) * NSTRIDE_B + col] = bb[1].y;
+            buf_bT[(row * 8 + 6) * NSTRIDE_B + col] = bb[1].z;
+            buf_bT[(row * 8 + 7) * NSTRIDE_B + col] = bb[1].w;
+#else
             buf_b[buf_idx + 0] = bb[0].xy;
             buf_b[buf_idx + 1] = bb[0].zw;
             buf_b[buf_idx + 2] = bb[1].xy;
             buf_b[buf_idx + 3] = bb[1].zw;
+#endif
 #elif LOAD_VEC_B == 4
             const uint idx = pos_b + col * p.stride_b / LOAD_VEC_B + row;
             const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_B / 2;
@@ -542,19 +554,28 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
 #else
             FLOAT_TYPEV4 bb = FLOAT_TYPEV4(data_b[idx]);
 #endif
+#ifdef COOPMAT
+            buf_bT[(row * 4 + 0) * NSTRIDE_B + col] = bb.x;
+            buf_bT[(row * 4 + 1) * NSTRIDE_B + col] = bb.y;
+            buf_bT[(row * 4 + 2) * NSTRIDE_B + col] = bb.z;
+            buf_bT[(row * 4 + 3) * NSTRIDE_B + col] = bb.w;
+#else
             buf_b[buf_idx + 0] = bb.xy;
             buf_b[buf_idx + 1] = bb.zw;
+#endif
 #else // LOAD_VEC_BATCH_B == 2
             const uint idx = pos_b + col * p.stride_b + row * 2;
-            const uint buf_idx = col * SHMEM_STRIDE + row;
-            if (idx_n < p.N && block + row * 2 + 1 < end_k) {
-                buf_b[buf_idx] = FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b[idx]),
-                                              TO_FLOAT_TYPE(data_b[idx + 1]));
-            } else if (idx_n < p.N && block + row * 2 < end_k) {
-                buf_b[buf_idx] = FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b[idx]), 0.0f);
-            } else {
-                buf_b[buf_idx] = FLOAT_TYPEV2(0.0f);
-            }
+            const bool v0 = (idx_n < p.N && block + row * 2     < end_k);
+            const bool v1 = (idx_n < p.N && block + row * 2 + 1 < end_k);
+#ifdef COOPMAT
+            // AGX transpose-B: K-major, N-contiguous shared so coopMatLoad B is RowMajor
+            // and the fragment adjacent-N pair (n,n+1) is contiguous (vec2-pairable, no repack).
+            buf_bT[(row * 2    ) * NSTRIDE_B + col] = v0 ? TO_FLOAT_TYPE(data_b[idx    ]) : FLOAT_TYPE(0);
+            buf_bT[(row * 2 + 1) * NSTRIDE_B + col] = v1 ? TO_FLOAT_TYPE(data_b[idx + 1]) : FLOAT_TYPE(0);
+#else
+            buf_b[col * SHMEM_STRIDE + row] = FLOAT_TYPEV2(v0 ? TO_FLOAT_TYPE(data_b[idx]) : FLOAT_TYPE(0),
+                                                          v1 ? TO_FLOAT_TYPE(data_b[idx + 1]) : FLOAT_TYPE(0));
+#endif
 #endif
 }
 #else
@@ -565,10 +586,22 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
             const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
             const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_B / 2;
             FLOAT_TYPEV8 bb = FLOAT_TYPEV8(data_b[idx]);
+#ifdef COOPMAT
+            // AGX transpose-B (aligned f16 hot path): scatter 8 K-values into K-major, N-contiguous buf_bT
+            buf_bT[(row * 8 + 0) * NSTRIDE_B + col] = bb[0].x;
+            buf_bT[(row * 8 + 1) * NSTRIDE_B + col] = bb[0].y;
+            buf_bT[(row * 8 + 2) * NSTRIDE_B + col] = bb[0].z;
+            buf_bT[(row * 8 + 3) * NSTRIDE_B + col] = bb[0].w;
+            buf_bT[(row * 8 + 4) * NSTRIDE_B + col] = bb[1].x;
+            buf_bT[(row * 8 + 5) * NSTRIDE_B + col] = bb[1].y;
+            buf_bT[(row * 8 + 6) * NSTRIDE_B + col] = bb[1].z;
+            buf_bT[(row * 8 + 7) * NSTRIDE_B + col] = bb[1].w;
+#else
             buf_b[buf_idx + 0] = bb[0].xy;
             buf_b[buf_idx + 1] = bb[0].zw;
             buf_b[buf_idx + 2] = bb[1].xy;
             buf_b[buf_idx + 3] = bb[1].zw;
+#endif
 #elif LOAD_VEC_B == 4
             const u16vec2 row_idx = row_ids[col];
             const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
@@ -578,23 +611,28 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
 #else
             FLOAT_TYPEV4 bb = FLOAT_TYPEV4(data_b[idx]);
 #endif
+#ifdef COOPMAT
+            buf_bT[(row * 4 + 0) * NSTRIDE_B + col] = bb.x;
+            buf_bT[(row * 4 + 1) * NSTRIDE_B + col] = bb.y;
+            buf_bT[(row * 4 + 2) * NSTRIDE_B + col] = bb.z;
+            buf_bT[(row * 4 + 3) * NSTRIDE_B + col] = bb.w;
+#else
             buf_b[buf_idx + 0] = bb.xy;
             buf_b[buf_idx + 1] = bb.zw;
+#endif
 #else // LOAD_VEC_BATCH_B == 2
             const uint row_i = ic * BN + col;
-            const uint buf_idx = col * SHMEM_STRIDE + row;
-            if (row_i < _ne1 && block + row * 2 + 1 < end_k) {
-                const u16vec2 row_idx = row_ids[col];
-                const uint idx = pos_b + row_idx.y * p.batch_stride_b + (row_idx.x % p.ne11) * p.stride_b + row * 2;
-                buf_b[buf_idx] = FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b[idx]),
-                                              TO_FLOAT_TYPE(data_b[idx + 1]));
-            } else if (row_i < _ne1 && block + row * 2 < end_k) {
-                const u16vec2 row_idx = row_ids[col];
-                const uint idx = pos_b + row_idx.y * p.batch_stride_b + (row_idx.x % p.ne11) * p.stride_b + row * 2;
-                buf_b[buf_idx] = FLOAT_TYPEV2(TO_FLOAT_TYPE(data_b[idx]), 0.0f);
-            } else {
-                buf_b[buf_idx] = FLOAT_TYPEV2(0.0f);
-            }
+            const u16vec2 row_idx = row_ids[col];
+            const uint idx = pos_b + row_idx.y * p.batch_stride_b + (row_idx.x % p.ne11) * p.stride_b + row * 2;
+            const bool v0 = (row_i < _ne1 && block + row * 2     < end_k);
+            const bool v1 = (row_i < _ne1 && block + row * 2 + 1 < end_k);
+#ifdef COOPMAT
+            buf_bT[(row * 2    ) * NSTRIDE_B + col] = v0 ? TO_FLOAT_TYPE(data_b[idx    ]) : FLOAT_TYPE(0);
+            buf_bT[(row * 2 + 1) * NSTRIDE_B + col] = v1 ? TO_FLOAT_TYPE(data_b[idx + 1]) : FLOAT_TYPE(0);
+#else
+            buf_b[col * SHMEM_STRIDE + row] = FLOAT_TYPEV2(v0 ? TO_FLOAT_TYPE(data_b[idx]) : FLOAT_TYPE(0),
+                                                          v1 ? TO_FLOAT_TYPE(data_b[idx + 1]) : FLOAT_TYPE(0));
+#endif
 #endif
 }
 #endif

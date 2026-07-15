@@ -135,7 +135,13 @@ layout (constant_id = 3) const uint BK = 16;  // Assumed to be 32 if working wit
 #endif
 
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
+#if !defined(COOPMAT) || defined(AGX_HOIST_MM) || defined(AGX_DG_ACTIVE)
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
+#endif
+#ifdef COOPMAT
+#define NSTRIDE_B (BN + 4)
+shared FLOAT_TYPE buf_bT[BK * NSTRIDE_B];  // AGX transpose-B: replaces buf_b in coopmat variant (K-major, N-contig)
+#endif
 
 #define NUM_WARPS (BLOCK_SIZE / WARP)
 
@@ -380,7 +386,7 @@ void main() {
                 coopMatLoad(cache_a, buf_a, (warp_r * WM + cm_row * TM) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-                    coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(cache_b, buf_bT, i * NSTRIDE_B + (warp_c * WN + cm_col * TN), NSTRIDE_B, gl_CooperativeMatrixLayoutRowMajor);
 
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
                 }
