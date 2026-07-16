@@ -48,37 +48,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
             const uint32_t qs0_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4];
             const uint32_t qs64_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4 + 16];
 
-            const uint32_t qs0_u32_lo4 = qs0_u32 & 0x0F0F0F0F;
-            const uint32_t qs0_u32_hi4 = (qs0_u32 >> 4) & 0x0F0F0F0F;
-            const uint32_t qs64_u32_lo4 = qs64_u32 & 0x0F0F0F0F;
-            const uint32_t qs64_u32_hi4 = (qs64_u32 >> 4) & 0x0F0F0F0F;
-
-            const vec4 qs0_lo4 = vec4(unpack8(qs0_u32_lo4));
-            const vec4 qs64_lo4 = vec4(unpack8(qs64_u32_lo4));
-            const vec4 qs0_hi4 = vec4(unpack8(qs0_u32_hi4));
-            const vec4 qs64_hi4 = vec4(unpack8(qs64_u32_hi4));
-
-            const FLOAT_TYPE q4_0  = qs0_lo4.x;
-            const FLOAT_TYPE q4_1  = qs0_lo4.y;
-            const FLOAT_TYPE q4_2  = qs0_lo4.z;
-            const FLOAT_TYPE q4_3  = qs0_lo4.w;
-            const FLOAT_TYPE q4_4  = qs0_hi4.x;
-            const FLOAT_TYPE q4_5  = qs0_hi4.y;
-            const FLOAT_TYPE q4_6  = qs0_hi4.z;
-            const FLOAT_TYPE q4_7  = qs0_hi4.w;
-            const FLOAT_TYPE q4_8  = qs64_lo4.x;
-            const FLOAT_TYPE q4_9  = qs64_lo4.y;
-            const FLOAT_TYPE q4_10 = qs64_lo4.z;
-            const FLOAT_TYPE q4_11 = qs64_lo4.w;
-            const FLOAT_TYPE q4_12 = qs64_hi4.x;
-            const FLOAT_TYPE q4_13 = qs64_hi4.y;
-            const FLOAT_TYPE q4_14 = qs64_hi4.z;
-            const FLOAT_TYPE q4_15 = qs64_hi4.w;
-
-            const FLOAT_TYPE sx = fma(FLOAT_TYPE(by10.x),  q4_0,  fma(FLOAT_TYPE(by10.y),  q4_1,  fma(FLOAT_TYPE(by10.z),  q4_2,  FLOAT_TYPE(by10.w) *  q4_3)));
-            const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132.x), q4_4,  fma(FLOAT_TYPE(by132.y), q4_5,  fma(FLOAT_TYPE(by132.z), q4_6,  FLOAT_TYPE(by132.w) * q4_7)));
-            const FLOAT_TYPE sz = fma(FLOAT_TYPE(by20.x),  q4_8,  fma(FLOAT_TYPE(by20.y),  q4_9,  fma(FLOAT_TYPE(by20.z),  q4_10, FLOAT_TYPE(by20.w) *  q4_11)));
-            const FLOAT_TYPE sw = fma(FLOAT_TYPE(by232.x), q4_12, fma(FLOAT_TYPE(by232.y), q4_13, fma(FLOAT_TYPE(by232.z), q4_14, FLOAT_TYPE(by232.w) * q4_15)));
+            // Metal-style: multiply activation by masked-int nibble in place (no unpack8 -> float vec4)
+            const FLOAT_TYPE sx = fma(FLOAT_TYPE(by10.x),  FLOAT_TYPE( qs0_u32        & 0xF), fma(FLOAT_TYPE(by10.y),  FLOAT_TYPE((qs0_u32 >>  8) & 0xF), fma(FLOAT_TYPE(by10.z),  FLOAT_TYPE((qs0_u32 >> 16) & 0xF), FLOAT_TYPE(by10.w)  * FLOAT_TYPE((qs0_u32 >> 24) & 0xF))));
+            const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132.x), FLOAT_TYPE((qs0_u32 >>  4) & 0xF), fma(FLOAT_TYPE(by132.y), FLOAT_TYPE((qs0_u32 >> 12) & 0xF), fma(FLOAT_TYPE(by132.z), FLOAT_TYPE((qs0_u32 >> 20) & 0xF), FLOAT_TYPE(by132.w) * FLOAT_TYPE((qs0_u32 >> 28) & 0xF))));
+            const FLOAT_TYPE sz = fma(FLOAT_TYPE(by20.x),  FLOAT_TYPE( qs64_u32       & 0xF), fma(FLOAT_TYPE(by20.y),  FLOAT_TYPE((qs64_u32 >> 8) & 0xF), fma(FLOAT_TYPE(by20.z),  FLOAT_TYPE((qs64_u32 >> 16) & 0xF), FLOAT_TYPE(by20.w)  * FLOAT_TYPE((qs64_u32 >> 24) & 0xF))));
+            const FLOAT_TYPE sw = fma(FLOAT_TYPE(by232.x), FLOAT_TYPE((qs64_u32 >> 4) & 0xF), fma(FLOAT_TYPE(by232.y), FLOAT_TYPE((qs64_u32 >> 12) & 0xF), fma(FLOAT_TYPE(by232.z), FLOAT_TYPE((qs64_u32 >> 20) & 0xF), FLOAT_TYPE(by232.w) * FLOAT_TYPE((qs64_u32 >> 28) & 0xF))));
             // smin: row-independent B-sums (s10..s232) times per-row min-scales (sc2,sc3,sc6,sc7)
             const FLOAT_TYPE smin = fma(s10, sc2, fma(s132, sc3, fma(s20, sc6, s232 * sc7)));
             temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
