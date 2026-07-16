@@ -4702,7 +4702,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // mul_mat_vec (decode) is memory-bound on AGX; more rows/workgroup
         // helps. Measured M1 + Llama-3.2-3B Q4_0: tg128 18.5 -> ~20 t/s.
         rm_stdq = 2;
-        rm_kq = 4;
+        rm_kq = getenv("AGX_RM_KQ") ? (uint32_t)atoi(getenv("AGX_RM_KQ")) : 4;
     }
     uint32_t rm_iq = 2 * rm_kq;
 
