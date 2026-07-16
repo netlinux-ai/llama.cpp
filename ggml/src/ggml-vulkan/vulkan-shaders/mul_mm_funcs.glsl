@@ -1,3 +1,4 @@
+#define AGX_WIDE16 1
 void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
@@ -209,7 +210,11 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #endif
 #endif
             const uint ib = idx / 64;                  // 4 values per idx
+#ifdef AGX_WIDE16
+            const uint iqs = ((pos_a + row) % 64) * 2;  // col-invariant (== idx%64 for aligned K) -> hoists scale decode out of row-unroll (Metal 16-wide amortization)
+#else
             const uint iqs = (idx % 64) * 2;           // 0,2,4..126
+#endif
 
             const uint n = iqs / 32;                   // 0,1,2,3
             const uint b = (iqs % 32) / 16;            // 0,1
@@ -245,7 +250,11 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_A / 2;
 
             const uint ib = idx / 64;                  // 4 values per idx
+#ifdef AGX_WIDE16
+            const uint iqs = ((pos_a + row) % 64) * 2;  // col-invariant (== idx%64 for aligned K) -> hoists scale decode out of row-unroll (Metal 16-wide amortization)
+#else
             const uint iqs = (idx % 64) * 2;           // 0,2,4..126
+#endif
 
             const uint n = iqs / 32;                   // 0,1,2,3
             const uint b = (iqs % 32) / 16;            // 0,1
