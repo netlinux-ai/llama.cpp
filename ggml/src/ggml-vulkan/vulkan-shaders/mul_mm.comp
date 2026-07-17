@@ -80,6 +80,12 @@ layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer Counts {int data_expert_count[];};
 #endif
 
+#ifdef AGX_UNPACKED_SCALES
+// pre-unpacked Q4_K (d,m) scales appended to the binding-0 weight buffer (read via a_scale_offset).
+// Aliases binding 0 -> NO new descriptor binding. Env-gated; baseline never compiles this.
+layout (binding = 0) readonly buffer A_USCALE { f16vec2 data_a_uscale[]; };
+#endif
+
 layout (push_constant) uniform parameter
 {
     uint M;
@@ -106,6 +112,10 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+#ifdef AGX_UNPACKED_SCALES
+    uint padded_N;
+    uint a_scale_offset;
+#endif
 #endif
 } p;
 

@@ -1063,6 +1063,7 @@ struct vk_mat_mat_push_constants {
     uint32_t k_split;
     uint32_t ne02; uint32_t ne12; uint32_t broadcast2; uint32_t broadcast3;
     uint32_t padded_N;
+    uint32_t a_scale_offset;  // AGX_UNPACKED_SCALES: f16vec2 offset of appended Q4_K scales in binding 0
 };
 
 #define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
@@ -8098,7 +8099,8 @@ static void ggml_vk_matmul(
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
-        uint32_t padded_n) {
+        uint32_t padded_n,
+        uint32_t a_scale_offset = 0) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
     if (split_k == 1) {
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, CEIL_DIV(batch, ctx->device->properties.limits.maxComputeWorkGroupCount[2]));
@@ -8107,7 +8109,7 @@ static void ggml_vk_matmul(
         while (base_work_group_z < batch) {
             uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
-            const vk_mat_mat_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, padded_n };
+            const vk_mat_mat_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, padded_n, a_scale_offset };
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d }, pc, { m, n, groups_z });
             base_work_group_z += groups_z;
         }
@@ -8130,7 +8132,7 @@ static void ggml_vk_matmul(
     while (base_work_group_z < batch) {
         uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
-        const vk_mat_mat_push_constants pc1 = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n };
+        const vk_mat_mat_push_constants pc1 = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n, a_scale_offset };
         // Make sure enough workgroups get assigned for split k to work
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
         base_work_group_z += groups_z;
@@ -8715,13 +8717,17 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     // compute
+    static const bool agx_us_mm = getenv("AGX_UNPACKED_SCALES") != nullptr;
+    const bool agx_us_q4k = agx_us_mm && src0->type == GGML_TYPE_Q4_K && !qx_needs_dequant;
+    const uint64_t agx_scale_bytes = agx_us_q4k ? (uint64_t)(x_ne / 256) * 32 : 0;
+    const uint32_t agx_scale_off   = agx_us_q4k ? (uint32_t)(x_sz / 4) : 0;
     ggml_vk_matmul(
         ctx, subctx, pipeline,
-        { d_X, x_buf_offset, x_sz }, { d_Y, y_buf_offset, y_sz },
+        { d_X, x_buf_offset, x_sz + agx_scale_bytes }, { d_Y, y_buf_offset, y_sz },
         ggml_vk_subbuffer(ctx, d_D, d_buf_offset), { ctx->prealloc_split_k, 0, d_sz * split_k },
         ne01, ne11, ne10,
         ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
-        split_k, ne12*ne13, ne02, ne12, r2, r3, padded_n
+        split_k, ne12*ne13, ne02, ne12, r2, r3, padded_n, agx_scale_off
     );  // NOLINT
 
     if (x_non_contig || qx_needs_dequant) {
@@ -14920,6 +14926,30 @@ static void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml
     }
 
     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+
+    // AGX_UNPACKED_SCALES: append pre-unpacked Q4_K (d,m) scales after the weight region (read via aliased binding 0)
+    static const bool agx_us = getenv("AGX_UNPACKED_SCALES") != nullptr;
+    if (agx_us && tensor->type == GGML_TYPE_Q4_K && offset == 0 && size == ggml_nbytes(tensor)) {
+        const int nblocks = (int)(ggml_nelements(tensor) / 256);
+        const uint8_t * bytes = (const uint8_t *)data;
+        const size_t blk_sz = 2 + 2 + 12 + 128; // sizeof(block_q4_K)
+        std::vector<uint16_t> sc_buf((size_t)nblocks * 8 * 2);
+        for (int ib = 0; ib < nblocks; ib++) {
+            const uint8_t * blk = bytes + (size_t)ib * blk_sz;
+            const float d0    = ggml_fp16_to_fp32(*(const ggml_fp16_t*)(blk + 0));
+            const float dmin0 = ggml_fp16_to_fp32(*(const ggml_fp16_t*)(blk + 2));
+            const uint8_t * q = blk + 4;
+            for (int is = 0; is < 8; is++) {
+                uint8_t sc, mb;
+                if (is < 4) { sc = q[is] & 63; mb = q[is+4] & 63; }
+                else { sc = (q[is+4] & 0xF) | ((q[is-4] >> 6) << 4); mb = (q[is+4] >> 4) | ((q[is] >> 6) << 4); }
+                sc_buf[(size_t)ib*16 + is*2 + 0] = ggml_fp32_to_fp16( d0   * (float)sc);
+                sc_buf[(size_t)ib*16 + is*2 + 1] = ggml_fp32_to_fp16(-dmin0 * (float)mb);
+            }
+        }
+        ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + ggml_nbytes(tensor),
+                             sc_buf.data(), sc_buf.size() * sizeof(uint16_t));
+    }
 }
 
 static void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset,
@@ -15039,7 +15069,12 @@ static size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_
 }
 
 static size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    return ggml_nbytes(tensor);
+    size_t sz = ggml_nbytes(tensor);
+    static const bool agx_us = getenv("AGX_UNPACKED_SCALES") != nullptr;
+    if (agx_us && tensor->type == GGML_TYPE_Q4_K) {
+        sz += (ggml_nelements(tensor) / 256) * 8 * 2 * sizeof(uint16_t); // 8 subblk*(d,m) f16 = 32B/block
+    }
+    return sz;
 
     UNUSED(buft);
 }

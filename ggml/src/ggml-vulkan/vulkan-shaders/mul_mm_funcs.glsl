@@ -221,6 +221,11 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             const uint is = 2 * n + b;                 // 0..7
             const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
 
+#if defined(AGX_UNPACKED_SCALES) && !defined(MUL_MAT_ID)
+            const f16vec2 dm_pre = data_a_uscale[p.a_scale_offset + ib*8u + is];
+            const float d = float(dm_pre.x);
+            const float m = float(dm_pre.y);
+#else
             const vec2 loadd = vec2(data_a[ib].dm);
 
             const uvec3 scales = uvec3(data_a_packed32[ib].scales[0],
@@ -240,6 +245,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
             const float d = loadd.x * sc;
             const float m = -loadd.y * mbyte;
+#endif
 
             const vec4 q = vec4(unpack8((data_a_packed32[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F));
 
@@ -262,6 +268,11 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
             const uint qhi = (iqs % 16) * 2;           // 0,2,4..30
 
+#if defined(AGX_UNPACKED_SCALES) && !defined(MUL_MAT_ID)
+            const f16vec2 dm_pre = data_a_uscale[p.a_scale_offset + ib*8u + is];
+            const float d = float(dm_pre.x);
+            const float m = float(dm_pre.y);
+#else
             const vec2 loadd = vec2(data_a[ib].dm);
 
             const uvec3 scales = uvec3(data_a_packed32[ib].scales[0],
@@ -281,6 +292,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
             const float d = loadd.x * sc;
             const float m = -loadd.y * mbyte;
+#endif
 
             const uint qs = (data_a_packed32[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F;
             const uint qh = ((data_a_packed32[ib].qh[qhi / 4] >> (iqs / 16)) & 0x01010101) << 4;

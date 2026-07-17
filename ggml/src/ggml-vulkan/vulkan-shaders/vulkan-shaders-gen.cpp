@@ -486,6 +486,10 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         if (getenv("AGX_MIN_DEQUANT")) {
             base_dict["AGX_MIN_DEQUANT"] = "1";
         }
+        // pre-unpacked Q4_K scales appended to binding-0 (read via offset, no new binding). Env-gated.
+        if (getenv("AGX_UNPACKED_SCALES")) {
+            base_dict["AGX_UNPACKED_SCALES"] = "1";
+        }
         // pt60: direct-global coopMatLoad (skip shared staging, +76% in microbench).
         // Only activates in the aligned f16 variant inside mul_mm.comp. Env-gated.
         if (getenv("AGX_DIRECT_GLOBAL")) {
