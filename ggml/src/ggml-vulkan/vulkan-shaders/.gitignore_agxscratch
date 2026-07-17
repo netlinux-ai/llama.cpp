@@ -1,0 +1,6 @@
+*.bak
+*.bak_*
+*.baseline_safe
+*.transposeB_broken
+.gitignore_agxscratch
+*.hoistbak

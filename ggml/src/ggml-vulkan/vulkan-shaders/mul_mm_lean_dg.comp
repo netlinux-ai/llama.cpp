@@ -1,0 +1,65 @@
+#version 450
+// log259: LEAN pure-DG f16-acc register-blocked coopmat GEMM for AGX (route-b core).
+// D[M,N] = A[M,K] (f16, RowMajor) x B[N,K] (f16, ggml layout -> B operand ColumnMajor) ; D f32.
+// Structure = verified microbench cm_gemm_2d (WGSG4 MA4NB4, f16 acc, 211 gpr, 1.68 TFLOPS = Apple parity).
+// FIX log259: workgroup axes matched to ggml/stock mul_mm (M=wg.x, N=wg.y); D store ColumnMajor stride_d=M.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#ifndef MA
+#define MA 4
+#endif
+#ifndef NB
+#define NB 4
+#endif
+#ifndef WGSG
+#define WGSG 4
+#endif
+#define TILEM (WGSG*MA*16)   // BM
+#define TILEN (NB*16)        // BN
+layout(local_size_x = WGSG*32) in;
+
+layout(push_constant) uniform parameter {
+    uint M; uint N; uint K;
+    uint stride_a; uint stride_b; uint stride_d;
+    uint batch_stride_a; uint batch_stride_b; uint batch_stride_d;
+} p;
+
+layout(binding=0) readonly buffer A { float16_t data_a[]; };
+layout(binding=1) readonly buffer B { float16_t data_b[]; };
+layout(binding=2) writeonly buffer D { float data_d[]; };
+
+void main(){
+  uint sg = gl_SubgroupID;
+  uint row0 = gl_WorkGroupID.x*TILEM + sg*MA*16;   // M index (stock: ir = wg.x)
+  uint col0 = gl_WorkGroupID.y*TILEN;              // N index (stock: ic = wg.y)
+
+  coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> acc[MA][NB];
+  [[unroll]] for(int i=0;i<MA;i++)[[unroll]] for(int j=0;j<NB;j++)
+    acc[i][j]=coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+
+  for(uint k0=0;k0<p.K;k0+=16){
+    coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> ma[MA];
+    coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> mb[NB];
+    // A[M,K] RowMajor: element (m,k) at data_a[m*stride_a + k]; tile at (row0+i*16, k0)
+    [[unroll]] for(int i=0;i<MA;i++)
+      coopMatLoad(ma[i], data_a, (row0+uint(i)*16)*p.stride_a + k0, p.stride_a, gl_CooperativeMatrixLayoutRowMajor);
+    // B[N,K] RowMajor in memory: element (n,k) at data_b[n*stride_b + k]; as coopmat B operand (KxN) this is
+    // ColumnMajor with column stride stride_b; tile base for (k0, col0+j*16) = (col0+j*16)*stride_b + k0.
+    [[unroll]] for(int j=0;j<NB;j++)
+      coopMatLoad(mb[j], data_b, (col0+uint(j)*16)*p.stride_b + k0, p.stride_b, gl_CooperativeMatrixLayoutColumnMajor);
+    [[unroll]] for(int i=0;i<MA;i++)[[unroll]] for(int j=0;j<NB;j++)
+      acc[i][j]=coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+  }
+  // D[M,N] with M contiguous (ggml dst ne0=M): element (m,n) at data_d[n*stride_d + m], stride_d = M.
+  // Store ColumnMajor (row=m,col=n): base + col*stride_d + row -> (col0+j*16)*stride_d + (row0+i*16).
+  [[unroll]] for(int i=0;i<MA;i++)[[unroll]] for(int j=0;j<NB;j++){
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> a32 =
+      coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(acc[i][j]);
+    coopMatStore(a32, data_d, (col0+uint(j)*16)*p.stride_d + (row0+uint(i)*16), p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+  }
+}
